@@ -114,20 +114,46 @@ async def build_package(cfg: dict, sources: list[tuple[str, bytes]], put: Put, p
         raws = raws[:max_plots]
     for p in problems:
         log(f'WARN {p}')
-    seen_ids: dict[str, int] = {}
+    # Reserve original IDs so a generated suffix never takes another plot's supplied ID.
+    original_ids = {str(r.get('plotId')) for r in raws}
+    used_ids: set[str] = set()
+    suffixes: dict[str, int] = {}
     for r in raws:
         pid = str(r.get('plotId'))
-        if pid in seen_ids:
-            seen_ids[pid] += 1
-            r['plotId'] = f'{pid}-{seen_ids[pid]}'
-            r.setdefault('warnings', []).append(f'plot ID {pid} used more than once: renamed to {r["plotId"]}')
-        else:
-            seen_ids[pid] = 1
+        unique = pid
+        if pid in used_ids:
+            n = suffixes.get(pid, 2)
+            while f'{pid}-{n}' in original_ids or f'{pid}-{n}' in used_ids:
+                n += 1
+            unique = f'{pid}-{n}'
+            suffixes[pid] = n + 1
+            r.setdefault('warnings', []).append(f'plot ID {pid} used more than once: renamed to {unique}')
+        r['plotId'] = unique
+        used_ids.add(unique)
 
     opts = {'defaultCountry': cfg.get('defaultCountry'), 'defaultProducerName': cfg.get('defaultProducerName'),
             'commodity': cfg.get('commodity'), 'sourceCrs': cfg.get('sourceCrs')}
     plots = [repair_plot(r, opts) for r in raws]
     cross_plot_checks(plots, drop_duplicates=cfg.get('removeDuplicates', True))
+    max_out = min(D.MAX_GEO_BYTES, int(float(cfg.get('maxOutputFileMb', 24)) * 1024 * 1024))
+    # A single oversized feature cannot be split without changing its plot geometry.
+    # Keep it in the attention output, not the clean file or DDS draft.
+    for p in plots:
+        if p.get('geojson') and len(D.dumps(D.feature_collection([p])).encode()) > max_out:
+            p['errors'].append('single plot exceeds the clean file byte limit; review and simplify the source geometry')
+            p['geometryStatus'] = 'needs_attention'
+    # Reserve unique sanitized evidence keys before concurrent work starts.
+    used_keys: set[str] = set()
+    evidence_keys: list[str] = []
+    for i, p in enumerate(plots):
+        base = key_safe(p['plotId'])
+        candidate = f'plot-{base}.pdf'
+        n = 1
+        while candidate.casefold() in used_keys:
+            candidate = f'plot-{base[:100]}-{i + 1}-{n}.pdf'
+            n += 1
+        used_keys.add(candidate.casefold())
+        evidence_keys.append(candidate)
     log(f'{len(plots)} plots parsed: ' + ', '.join(f"{s}={sum(p['geometryStatus'] == s for p in plots)}" for s in ('ok', 'fixed', 'needs_attention')))
 
     do_screen = cfg.get('runScreening', True)
@@ -193,13 +219,9 @@ async def build_package(cfg: dict, sources: list[tuple[str, bytes]], put: Put, p
             if not do_screen and plot.get('shape') is not None:
                 flag, reasons = 'not_screened', ['screening disabled in input']
             row = make_row(plot, sr, flag, reasons)
+            pdf = None
             if cfg.get('generatePdf', True) and plot.get('shape') is not None:
-                key = f"plot-{key_safe(plot['plotId'])}.pdf"
                 pdf = await asyncio.to_thread(build_pdf, row, plot, sr, run_meta)
-                await put(key, pdf, 'application/pdf')
-                row['pdfKey'] = key
-                row['pdfUrl'] = await _link(url, key)
-                pdf_keys.append(key)
             billable = plot.get('shape') is not None and (not do_screen or (sr is not None and sr.status in ('ok', 'partial', 'no_coverage')))
             row['charged'] = False
             if billable:
@@ -211,6 +233,12 @@ async def build_package(cfg: dict, sources: list[tuple[str, bytes]], put: Put, p
                     stop.set()
                     log('Max charge reached: stopping. Remaining plots are not processed or charged.')
                     return
+            if pdf is not None:
+                key = evidence_keys[i]
+                await put(key, pdf, 'application/pdf')
+                row['pdfKey'] = key
+                row['pdfUrl'] = await _link(url, key)
+                pdf_keys.append(key)
             plot['row'] = row
             rows.append(row)
             if len(rows) % 25 == 0:
@@ -230,7 +258,6 @@ async def build_package(cfg: dict, sources: list[tuple[str, bytes]], put: Put, p
     done = [p for p in plots if p.get('row')]
     clean = [p for p in done if p['geometryStatus'] != 'needs_attention' and p.get('geojson')]
     attention = [p for p in done if p['geometryStatus'] == 'needs_attention' and p.get('geojson')]
-    max_out = int(float(cfg.get('maxOutputFileMb', 24)) * 1024 * 1024)
     chunks = D.split_by_size(clean, max_out, int(cfg.get('maxPlotsPerFile', 1000))) if clean else []
     clean_keys: list[str] = []
     validation: list[str] = []
@@ -238,7 +265,7 @@ async def build_package(cfg: dict, sources: list[tuple[str, bytes]], put: Put, p
     for n, ch in enumerate(chunks):
         key = 'EUDR_CLEAN.geojson' if len(chunks) == 1 else f'EUDR_CLEAN_part{n + 1}.geojson'
         fc = D.feature_collection(ch)
-        validation += [f'{key}: {x}' for x in validate_fc(fc, cattle=all_cattle, max_bytes=max_out + 1)]
+        validation += [f'{key}: {x}' for x in validate_fc(fc, cattle=all_cattle, max_bytes=max_out)]
         await put(key, D.dumps(fc).encode(), 'application/geo+json')
         clean_keys.append(key)
         for p in ch:
@@ -257,6 +284,7 @@ async def build_package(cfg: dict, sources: list[tuple[str, bytes]], put: Put, p
     summary = {
         'generatedAt': generated + 'Z', 'version': VERSION, 'plotsFound': len(raws) + skipped, 'plotsProcessed': len(rows),
         'plotsCharged': charged, 'plotsSkippedByCap': skipped, 'plotsSkippedTimeLimit': timed_out,
+        'plotsSkippedChargeLimit': len(plots) - len(done) if stop.is_set() else 0,
         'screeningSourceDown': (screener.down if screener is not None else None), 'inputProblems': problems,
         'plotsNotScreenedMapError': sum(r.get('screeningStatus') == 'error' for r in rows),
         'forest2020Sources': (dict(screener.source_counts) if screener is not None else None),

@@ -7,7 +7,7 @@ Built for EU importers, traders, exporters, cooperatives and compliance consulta
 - 🛠️ **Fixes the file:** open rings, self-intersections ("bow-ties"), holes, clockwise rings, swapped lat/lon, altitude values, more than 6 decimals, duplicate points, wrong property names, country names instead of ISO codes, area as text.
 - 🌳 **Screens every plot:** % forest on 31 Dec 2020 (EC JRC GFC2020 V4) and hectares of tree-cover loss in 2021-2025 (Hansen/UMD GFC v1.13), with a clear flag: `likely_compliant`, `needs_review` or `high_risk`.
 - 📄 **Evidence you can file:** a one-page PDF per plot with a map, the numbers, data sources with versions, read timestamps and the full fix log.
-- 📦 **Ready to submit:** `EUDR_CLEAN.geojson` (re-validated, split under 25 MB / 1,000 plots), `DDS_DRAFT.json` with base64 geometry per producer and a list of what you still have to fill in, and everything zipped.
+- 📦 **Ready for operator review:** `EUDR_CLEAN.geojson` (re-validated, split under 25 MB / 1,000 plots), `DDS_DRAFT.json` with base64 geometry per producer and a list of what you still have to fill in, and everything zipped.
 - 🔑 **No API keys, no GIS software:** the maps are read straight from the public JRC and UMD files.
 - 💸 **Pay per plot:** $0.03 per plot processed. Plots with no usable geometry are free.
 
@@ -184,3 +184,7 @@ If you only need the file fixed, the fixer is cheaper. If you need the whole pac
 **Related LatentLark Actors:** send the plots table to a spreadsheet with [Google Sheets Export & Import (No OAuth)](https://apify.com/latentlark/sheets-export).
 
 Made by **LatentLark**. More tools: [apify.com/latentlark](https://apify.com/latentlark).
+
+### Package integrity
+
+Plot IDs (including supplied suffixes) and sanitized PDF filenames remain unique. File limits are measured in encoded UTF-8 bytes, not character count; a single oversized plot remains in the attention output rather than the clean GeoJSON/DDS. When a shipment is split into multiple DDS drafts, the overall shipment weight is not copied into every part: the operator must allocate the correct weight per draft before filing. The summary distinguishes plots omitted by the charge limit from the input cap and time limit, and evidence PDFs are saved only for included rows. This is screening evidence and a draft, not a guarantee of regulatory compliance or acceptance by TRACES.

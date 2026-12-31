@@ -29,12 +29,12 @@ def dumps(obj: Any) -> str:
 def split_by_size(plots: list[dict], max_bytes: int, max_features: int) -> list[list[dict]]:
     """Split plots into chunks whose FeatureCollection stays under max_bytes and max_features."""
     chunks: list[list[dict]] = [[]]
-    size = len(dumps(feature_collection([])))
+    size = len(dumps(feature_collection([])).encode())
     for p in plots:
-        f = len(dumps({'type': 'Feature', 'properties': p['props'], 'geometry': p['geojson']})) + 1
+        f = len(dumps({'type': 'Feature', 'properties': p['props'], 'geometry': p['geojson']}).encode()) + 1
         if chunks[-1] and (size + f > max_bytes or len(chunks[-1]) >= max_features):
             chunks.append([])
-            size = len(dumps(feature_collection([])))
+            size = len(dumps(feature_collection([])).encode())
         chunks[-1].append(p)
         size += f
     return [c for c in chunks if c]
@@ -50,14 +50,19 @@ def build_dds(plots: list[dict], cfg: dict) -> list[dict]:
         groups.setdefault(key, []).append(p)
     producers = []
     for (name, cc), ps in groups.items():
-        fc = feature_collection(ps)
-        producers.append({
-            'country': cc or None,
-            'name': name or None,
-            'geometryGeojson': base64.b64encode(dumps(fc).encode()).decode(),
-            '_plots': [p['plotId'] for p in ps],
-            '_geojsonBytes': len(dumps(fc).encode()),
-        })
+        # One producer can itself exceed the geometry payload limit. Keep whole plots,
+        # partition its FeatureCollections, then pack the resulting entries into drafts.
+        for part in split_by_size(ps, MAX_GEO_BYTES, MAX_PRODUCERS_PER_DDS):
+            raw = dumps(feature_collection(part)).encode()
+            if len(raw) > MAX_GEO_BYTES:
+                raise ValueError('single producer plot exceeds the DDS geometry byte limit')
+            producers.append({
+                'country': cc or None,
+                'name': name or None,
+                'geometryGeojson': base64.b64encode(raw).decode(),
+                '_plots': [p['plotId'] for p in part],
+                '_geojsonBytes': len(raw),
+            })
     drafts = []
     chunk: list[dict] = []
     size = 0
@@ -78,6 +83,8 @@ def build_dds(plots: list[dict], cfg: dict) -> list[dict]:
             'legality of production evidence (Art. 3(b), Art. 9(1)(h))']
     for i, prods in enumerate(drafts):
         missing = [m for m in must if not _filled(m, cfg, hs)]
+        if len(drafts) > 1:
+            missing.append('commodities.descriptors.goodsMeasure.netWeight: assign the weight for this part; do not repeat the shipment total')
         if hs and not cfg.get('hsHeading'):
             missing.append(f'confirm hsHeading: {hs} is only a default suggested from the commodity')
         for pr in prods:
@@ -97,7 +104,7 @@ def build_dds(plots: list[dict], cfg: dict) -> list[dict]:
                 'commodities': [{
                     'position': 1,
                     'descriptors': {'descriptionOfGoods': cfg.get('descriptionOfGoods') or None,
-                                    'goodsMeasure': {'netWeight': cfg.get('netWeightKg'), 'supplementaryUnit': None,
+                                    'goodsMeasure': {'netWeight': cfg.get('netWeightKg') if len(drafts) == 1 else None, 'supplementaryUnit': None,
                                                      'supplementaryUnitQualifier': None}},
                     'hsHeading': hs,
                     'speciesInfo': None if commodity != 'wood' else {'scientificName': None, 'commonName': None},
