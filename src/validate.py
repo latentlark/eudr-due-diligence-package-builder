@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import Decimal
 
 import pycountry
 from shapely.geometry import shape as to_shape
@@ -12,13 +13,12 @@ PROPS = {'ProducerName', 'ProducerCountry', 'ProductionPlace', 'Area'}
 
 
 def _decimals(v: float) -> int:
-    r = repr(float(v))
-    return len(r.split('.')[1]) if '.' in r and 'e' not in r else (10 if 'e' in r else 0)
+    return max(0, -Decimal(str(v)).normalize().as_tuple().exponent)
 
 
 def validate_fc(fc: dict, cattle: bool = False, max_bytes: int = 25 * 1024 * 1024) -> list[str]:
     issues: list[str] = []
-    raw = json.dumps(fc, separators=(',', ':'))
+    raw = json.dumps(fc, separators=(',', ':'), ensure_ascii=False)
     if len(raw.encode()) > max_bytes:
         issues.append(f'file is {len(raw.encode())} bytes, over the {max_bytes} byte limit')
     if fc.get('type') != 'FeatureCollection':
